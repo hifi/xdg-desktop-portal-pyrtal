@@ -1,7 +1,7 @@
 import logging
-from dbus_fast import Variant
+from dbus_fast import Message, Variant
 from dbus_fast.service import ServiceInterface, method, dbus_property
-from dbus_fast.constants import PropertyAccess
+from dbus_fast.constants import MessageType, PropertyAccess
 
 from .session import XdpSession
 from .virtual_keyboard import VirtualKeyboard
@@ -9,6 +9,11 @@ from .virtual_keyboard import VirtualKeyboard
 logger = logging.getLogger(__name__)
 
 DEVICE_KEYBOARD = 1
+
+# Backend that shows the permission dialog
+ACCESS_BUS_NAME = "org.freedesktop.impl.portal.desktop.gtk"
+ACCESS_OBJECT_PATH = "/org/freedesktop/portal/desktop"
+ACCESS_INTERFACE = "org.freedesktop.impl.portal.Access"
 
 class RemoteDesktop(ServiceInterface):
     interface = "org.freedesktop.impl.portal.RemoteDesktop"
@@ -44,9 +49,47 @@ class RemoteDesktop(ServiceInterface):
         self._devices = requested & DEVICE_KEYBOARD
         return [0, {'devices': Variant('u', self._devices)}]
 
+    async def _ask_user(self, handle: str, app_id: str, parent_window: str) -> bool:
+        """Ask the user to allow keyboard input. Anything but an explicit allow is a denial."""
+        name = app_id or "An unidentified application"
+        try:
+            reply = await self.bus.call(Message(
+                destination=ACCESS_BUS_NAME,
+                path=ACCESS_OBJECT_PATH,
+                interface=ACCESS_INTERFACE,
+                member="AccessDialog",
+                signature="osssssa{sv}",
+                body=[
+                    handle,
+                    app_id,
+                    parent_window,
+                    "Allow keyboard control?",
+                    f"{name} wants to type into other windows.",
+                    "It will be able to type into whichever window has focus.",
+                    {
+                        "grant_label": Variant("s", "Allow"),
+                        "deny_label": Variant("s", "Deny"),
+                    },
+                ],
+            ))
+        except Exception:
+            logger.exception("Permission dialog failed, denying keyboard input")
+            return False
+
+        if reply is None or reply.message_type != MessageType.METHOD_RETURN:
+            logger.error("Permission dialog unavailable (is xdg-desktop-portal-gtk installed?), denying keyboard input: %s",
+                         reply.error_name if reply else "no reply")
+            return False
+
+        return reply.body[0] == 0
+
     @method()
-    def Start(self, handle: 'o', session_handle: 'o', app_id: 's', parent_window: 's', options: 'a{sv}') -> 'ua{sv}':
+    async def Start(self, handle: 'o', session_handle: 'o', app_id: 's', parent_window: 's', options: 'a{sv}') -> 'ua{sv}':
         logger.debug("Start(handle=%s, session_handle=%s, app_id=%s, parent_window=%s, options=%s)", handle, session_handle, app_id, parent_window, options)
+
+        if not await self._ask_user(handle, app_id, parent_window):
+            logger.info("Keyboard input not allowed for app_id '%s'", app_id)
+            return [1, {}]
 
         if not self._vkbd.connect(self._layout):
             logger.error("Virtual keyboard unavailable, can't start remote desktop session")
