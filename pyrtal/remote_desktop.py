@@ -1,8 +1,9 @@
 import logging
 from dbus_fast import Message, Variant
 from dbus_fast.service import ServiceInterface, method, dbus_property
-from dbus_fast.constants import MessageType, PropertyAccess
+from dbus_fast.constants import MessageFlag, MessageType, PropertyAccess
 
+from .request import XdpRequest
 from .session import XdpSession
 from .virtual_keyboard import VirtualKeyboard
 
@@ -83,11 +84,33 @@ class RemoteDesktop(ServiceInterface):
 
         return reply.body[0] == 0
 
+    def _close_dialog(self, handle: str):
+        """Close the permission dialog. The backend exports its request at the handle we gave it."""
+        self.bus.send(Message(
+            destination=ACCESS_BUS_NAME,
+            path=handle,
+            interface=XdpRequest.interface,
+            member="Close",
+            flags=MessageFlag.NO_REPLY_EXPECTED,
+        ))
+
     @method()
     async def Start(self, handle: 'o', session_handle: 'o', app_id: 's', parent_window: 's', options: 'a{sv}') -> 'ua{sv}':
         logger.debug("Start(handle=%s, session_handle=%s, app_id=%s, parent_window=%s, options=%s)", handle, session_handle, app_id, parent_window, options)
 
-        if not await self._ask_user(handle, app_id, parent_window):
+        # Lets xdg-desktop-portal cancel while the dialog is open, e.g. if the application quits
+        request = XdpRequest(handle, lambda: self._close_dialog(handle))
+        self.bus.export(handle, request)
+        try:
+            allowed = await self._ask_user(handle, app_id, parent_window)
+        finally:
+            self.bus.unexport(handle, request.interface)
+
+        if request.closed:
+            logger.info("Request cancelled for app_id '%s'", app_id)
+            return [2, {}]
+
+        if not allowed:
             logger.info("Keyboard input not allowed for app_id '%s'", app_id)
             return [1, {}]
 
